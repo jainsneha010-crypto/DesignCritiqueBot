@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Critique Studio — AI Design Review</title>
+  <meta name="description" content="AI-powered design critique tool. Upload any design and get expert feedback with scores, radar chart, and actionable suggestions." />
+
+  <!-- React + ReactDOM (production CDN) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Babel standalone — transpiles JSX in the browser -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    /* Base reset so the page background matches the app before React hydrates */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body { background: #f5f3ef; font-family: system-ui, sans-serif; }
+    #root { min-height: 100vh; }
+
+    /* Loading screen shown while Babel compiles */
+    #boot {
+      position: fixed; inset: 0; display: flex; align-items: center;
+      justify-content: center; flex-direction: column; gap: 1rem;
+      background: #f5f3ef; z-index: 9999; transition: opacity .3s;
+    }
+    #boot .logo {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, #5b5ef4, #818cf8);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 20px; color: #fff; box-shadow: 0 4px 16px #5b5ef455;
+    }
+    #boot .label {
+      font-family: 'Segoe UI', sans-serif; font-size: 0.85rem;
+      color: #8a8480; letter-spacing: 0.04em;
+    }
+    #boot .spinner {
+      width: 22px; height: 22px;
+      border: 2.5px solid #e8e4de; border-top-color: #5b5ef4;
+      border-radius: 50%; animation: bootSpin .75s linear infinite;
+    }
+    @keyframes bootSpin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+  <!-- Loading splash — hidden once React mounts -->
+  <div id="boot">
+    <div class="logo">◈</div>
+    <div class="label">Loading Critique Studio…</div>
+    <div class="spinner"></div>
+  </div>
+
+  <!-- React mounts here -->
+  <div id="root"></div>
+
+  <script type="text/babel">
+    // ─── Destructure React hooks from global ──────────────────────────────────
+    const { useState, useRef, useEffect } = React;
+
+    // ══════════════════════════════════════════════════════════════
+    // CONSTANTS
+    // ══════════════════════════════════════════════════════════════
+    const API_BASE64_HARD_LIMIT  = 5_242_880;
+    const BASE64_BUDGET          = API_BASE64_HARD_LIMIT * 0.95;
+    const RAW_COMPRESS_THRESHOLD = 3_826_918;
+    const UPLOAD_MAX             = 30 * 1024 * 1024;
+    const ACCEPTED_MIME          = new Set(["image/jpeg","image/jpg","image/png","image/webp"]);
+    const HISTORY_KEY            = "critique_studio_history_v3";
+    const DARK_KEY               = "critique_studio_dark_v1";
+    const MAX_HISTORY            = 20;
+
+    // ── Safe localStorage wrapper (never throws) ──────────────────
+    const LS = {
+      get: (k, fallback = null) => { try { const v = localStorage.getItem(k); return v !== null ? v : fallback; } catch { return fallback; } },
+      set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+      remove: (k) => { try { localStorage.removeItem(k); } catch {} },
+    };
+
+    // ══════════════════════════════════════════════════════════════
+    // THEME TOKENS
+    // ══════════════════════════════════════════════════════════════
+    const LIGHT = {
+      bg:"#f5f3ef", surface:"#ffffff", surfaceAlt:"#faf9f7",
+      border:"#e8e4de", borderStrong:"#d4cfc8",
+      text:"#1a1714", textBody:"#4a4640", textMuted:"#8a8480", textFaint:"#b8b4b0",
+      accent:"#5b5ef4", accentHov:"#4547d4", accentLight:"#ededfd", accentText:"#3c3eb8",
+      green:"#10b981", greenLight:"#ecfdf5", greenText:"#065f46",
+      red:"#ef4444", redLight:"#fef2f2", redText:"#991b1b",
+      amber:"#f59e0b", amberLight:"#fffbeb",
+      sky:"#0ea5e9", skyLight:"#f0f9ff", skyText:"#0369a1",
+      overlay:"rgba(0,0,0,0.45)", shadow:"0 1px 6px rgba(0,0,0,0.07)", shadowLg:"0 8px 32px rgba(0,0,0,0.14)",
+    };
+    const DARK = {
+      bg:"#0f0e0c", surface:"#1a1916", surfaceAlt:"#141210",
+      border:"#2a2724", borderStrong:"#3a3530",
+      text:"#f0ece4", textBody:"#b8b2aa", textMuted:"#706a64", textFaint:"#3a3630",
+      accent:"#6b6ef6", accentHov:"#7b7ef8", accentLight:"#1e1d3a", accentText:"#a0a3fc",
+      green:"#34d399", greenLight:"#0a1f18", greenText:"#6ee7b7",
+      red:"#f87171", redLight:"#1f0f0f", redText:"#fca5a5",
+      amber:"#fbbf24", amberLight:"#1c1a0a",
+      sky:"#38bdf8", skyLight:"#0c1f2a", skyText:"#7dd3fc",
+      overlay:"rgba(0,0,0,0.7)", shadow:"0 1px 6px rgba(0,0,0,0.3)", shadowLg:"0 8px 32px rgba(0,0,0,0.6)",
+    };
+
+    // ══════════════════════════════════════════════════════════════
+    // CONFIG DATA
+    // ══════════════════════════════════════════════════════════════
+    const DESIGN_TYPES = [
+      { id:"UI/App",       icon:"⌗", label:"UI / App" },
+      { id:"Poster",       icon:"◱", label:"Poster"   },
+      { id:"Logo",         icon:"◈", label:"Logo"     },
+      { id:"Social Media", icon:"◻", label:"Social"   },
+      { id:"Presentation", icon:"▣", label:"Slides"   },
+      { id:"Other",        icon:"◆", label:"Other"    },
+    ];
+    const LANGUAGES = [
+      { id:"English",    flag:"🇬🇧", label:"English"   },
+      { id:"Hindi",      flag:"🇮🇳", label:"हिंदी"     },
+      { id:"Spanish",    flag:"🇪🇸", label:"Español"   },
+      { id:"French",     flag:"🇫🇷", label:"Français"  },
+      { id:"Portuguese", flag:"🇧🇷", label:"Português" },
+      { id:"German",     flag:"🇩🇪", label:"Deutsch"   },
+    ];
+    const DEPTHS = [
+      { id:"quick",    label:"Quick",    sub:"3 sections · ~30s" },
+      { id:"standard", label:"Standard", sub:"9 sections · ~60s" },
+      { id:"deep",     label:"Deep",     sub:"Detailed · ~90s"   },
+    ];
+    const ALL_SECTIONS   = ["Design Overview","Typography","Visual Hierarchy","Color Usage","Layout & Composition","Usability","Strengths","Areas for Improvement","Actionable Suggestions"];
+    const QUICK_SECTIONS = ["Design Overview","Strengths","Actionable Suggestions"];
+    const SECTION_META   = {
+      "Design Overview":        { icon:"◈",  col:"#5b5ef4", bgL:"#ededfd", bgD:"#1e1d3a" },
+      "Typography":             { icon:"Aa", col:"#0ea5e9", bgL:"#f0f9ff", bgD:"#0c1f2a" },
+      "Visual Hierarchy":       { icon:"▲",  col:"#10b981", bgL:"#ecfdf5", bgD:"#0a1f18" },
+      "Color Usage":            { icon:"◉",  col:"#f59e0b", bgL:"#fffbeb", bgD:"#1c1a0a" },
+      "Layout & Composition":   { icon:"⊞",  col:"#8b5cf6", bgL:"#f5f3ff", bgD:"#1a1530" },
+      "Usability":              { icon:"⌖",  col:"#06b6d4", bgL:"#ecfeff", bgD:"#081e22" },
+      "Strengths":              { icon:"✦",  col:"#10b981", bgL:"#ecfdf5", bgD:"#0a1f18" },
+      "Areas for Improvement":  { icon:"◐",  col:"#f97316", bgL:"#fff7ed", bgD:"#1c1208" },
+      "Actionable Suggestions": { icon:"→",  col:"#5b5ef4", bgL:"#ededfd", bgD:"#1e1d3a" },
+    };
+
+    // ══════════════════════════════════════════════════════════════
+    // PROMPT BUILDER
+    // ══════════════════════════════════════════════════════════════
+    function buildPrompt(designType, depth, language, isComparison) {
+      const sections  = depth === "quick" ? QUICK_SECTIONS : ALL_SECTIONS;
+      const headings  = sections.map(s => `## ${s}`).join("\n");
+      const scoreKeys = sections.map(s => `"${s}":SCORE`).join(",");
+      const typeGuide = ({
+        "UI/App":        "Focus heavily on usability, user flow, accessibility, interaction patterns, and UI conventions.",
+        "Poster":        "Focus on visual impact, type hierarchy, color harmony, message clarity, and overall composition.",
+        "Logo":          "Focus on scalability, memorability, symbolism, color psychology, versatility, and brand expression.",
+        "Social Media":  "Focus on thumb-stopping appeal, brand consistency, text legibility at small sizes, and engagement.",
+        "Presentation":  "Focus on slide clarity, data visualization, readability from a distance, and consistent visual language.",
+        "Other":         "Apply comprehensive general design principles.",
+      })[designType] || "Apply general design principles.";
+      const depthGuide = ({
+        quick:    "Be concise — 2–3 sentences per section. Punchy, direct, immediately actionable.",
+        standard: "Be balanced — 3–4 sentences per section, specific and constructive.",
+        deep:     "Be exhaustive — 5–7 sentences per section, referencing design standards and advanced techniques.",
+      })[depth];
+      const langLine    = language !== "English" ? `\nCRITICAL: Write your ENTIRE response in ${language}. Every word must be in ${language}.` : "";
+      const compareLine = isComparison ? `\nYou receive TWO images — BEFORE (original) and AFTER (revised). Compare them directly in each section: note improvements, regressions, and what still needs work.` : "";
+      return `You are an expert design mentor with mastery in visual communication, UI/UX, typography, layout, and color theory.${compareLine}\n\nDesign type: ${designType}. ${typeGuide}\nCritique depth: ${depthGuide}${langLine}\n\nStructure your critique using ONLY these headings in this exact order:\n${headings}\n\nAfter your FINAL section, append this line EXACTLY (replace each SCORE with an integer 1–10, no other text on that line):\nSCORES_JSON:{${scoreKeys}}\n\nRules: Be constructive, specific, and actionable. Use **bold** for key terms. Use bullet points for lists.`;
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // UTILITIES
+    // ══════════════════════════════════════════════════════════════
+    const b64bytes       = s => s.length - (s.match(/={1,2}$/) || [""])[0].length;
+    const fmtBytes       = n => n >= 1_048_576 ? `${(n/1_048_576).toFixed(2)} MB` : `${(n/1024).toFixed(0)} KB`;
+    const scoreCol       = n => n >= 8 ? "#10b981" : n >= 6 ? "#f59e0b" : "#ef4444";
+    const avg            = obj => obj && Object.values(obj).length ? (Object.values(obj).reduce((a,b)=>a+b,0)/Object.values(obj).length).toFixed(1) : null;
+    const mimeFromDataUrl = url => url.split(";")[0].split(":")[1] || "image/jpeg";
+
+    function validateFile(file) {
+      if (!file) return { ok:false, error:"No file selected.", hint:"Choose an image." };
+      if (!ACCEPTED_MIME.has(file.type.toLowerCase()))
+        return { ok:false, error:`Unsupported format: "${file.type||"unknown"}"`, hint:"Accepted: PNG · JPG · JPEG · WEBP" };
+      if (file.size > UPLOAD_MAX)
+        return { ok:false, error:`File is ${fmtBytes(file.size)} — limit 30 MB.`, hint:"Export at a lower resolution and try again." };
+      return { ok:true };
+    }
+
+    function parseScores(text) {
+      const m = text.match(/SCORES_JSON:\{([^}]+)\}/);
+      if (!m) return null;
+      try { return JSON.parse(`{${m[1]}}`); } catch { return null; }
+    }
+    function stripScores(text) { return text.replace(/\s*SCORES_JSON:\{[^}]+\}/, "").trim(); }
+
+    async function makeThumbnail(previewUrl, maxW = 120) {
+      return new Promise(res => {
+        const img = new Image();
+        img.onload = () => {
+          const s = Math.min(1, maxW / img.naturalWidth);
+          const c = document.createElement("canvas");
+          c.width = Math.round(img.naturalWidth * s);
+          c.height = Math.round(img.naturalHeight * s);
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          res(c.toDataURL("image/jpeg", 0.6));
+        };
+        img.onerror = () => res(null);
+        img.src = previewUrl;
+      });
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // COMPRESSION PIPELINE
+    // ══════════════════════════════════════════════════════════════
+    const PASSES = [
+      { maxDim:1200, quality:0.80, label:"Pass 1 · 1200px · 80%" },
+      { maxDim:900,  quality:0.70, label:"Pass 2 · 900px · 70%"  },
+      { maxDim:720,  quality:0.60, label:"Pass 3 · 720px · 60%"  },
+      { maxDim:600,  quality:0.50, label:"Pass 4 · 600px · 50%"  },
+      { maxDim:480,  quality:0.40, label:"Pass 5 · 480px · 40%"  },
+    ];
+
+    function runPass(imgEl, maxDim, quality) {
+      let { naturalWidth:w, naturalHeight:h } = imgEl;
+      if (w > maxDim || h > maxDim) { const sc=Math.min(maxDim/w,maxDim/h); w=Math.round(w*sc); h=Math.round(h*sc); }
+      const c = document.createElement("canvas"); c.width=w; c.height=h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle="#ffffff"; ctx.fillRect(0,0,w,h); ctx.drawImage(imgEl,0,0,w,h);
+      const dataUrl = c.toDataURL("image/jpeg", quality);
+      const base64  = dataUrl.split(",")[1];
+      return { base64, dataUrl, bytes:b64bytes(base64), w, h };
+    }
+
+    function compressPipeline(originalDataUrl, rawBytes, onStatus) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onerror = () => reject({ error:"Could not decode the image.", hint:"Try a different file." });
+        img.onload  = () => {
+          const originalMime = mimeFromDataUrl(originalDataUrl);
+          if (rawBytes <= RAW_COMPRESS_THRESHOLD) {
+            const base64 = originalDataUrl.split(",")[1];
+            const bytes  = b64bytes(base64);
+            if (bytes <= BASE64_BUDGET)
+              return resolve({ base64, mime:originalMime, finalBytes:bytes, passes:0, compressed:false, previewUrl:originalDataUrl });
+          }
+          onStatus("Large image detected — optimising…", 8);
+          let idx=0, last=null;
+          const next = () => {
+            if (idx >= PASSES.length)
+              return reject({ error:`Could not compress below 5 MB (${fmtBytes(last?.bytes||0)}).`, hint:"Export at a lower resolution and try again." });
+            const pass = PASSES[idx];
+            onStatus(pass.label, 10+Math.round((idx/PASSES.length)*80));
+            setTimeout(() => {
+              try {
+                const r = runPass(img, pass.maxDim, pass.quality); last=r;
+                if (r.bytes <= BASE64_BUDGET) {
+                  onStatus("Finalising…", 95);
+                  setTimeout(() => resolve({ base64:r.base64, mime:"image/jpeg", finalBytes:r.bytes, passes:idx+1, compressed:true, dimensions:`${r.w}×${r.h}px`, previewUrl:originalDataUrl }), 60);
+                } else { idx++; next(); }
+              } catch(e) { reject({ error:"Compression failed: "+e.message, hint:"Try a different image." }); }
+            }, 80);
+          };
+          next();
+        };
+        img.src = originalDataUrl;
+      });
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // MARKDOWN PARSER
+    // ══════════════════════════════════════════════════════════════
+    function parseMarkdown(text) {
+      const lines=text.split("\n"), out=[]; let i=0;
+      while (i < lines.length) {
+        const l = lines[i];
+        if (l.startsWith("## "))      { out.push({ type:"h2", content:l.slice(3) }); }
+        else if (/^[-*] /.test(l))    { const items=[]; while(i<lines.length&&/^[-*] /.test(lines[i])){ items.push(lines[i].slice(2)); i++; } out.push({ type:"ul", items }); continue; }
+        else if (/^\d+\. /.test(l))   { const items=[]; while(i<lines.length&&/^\d+\. /.test(lines[i])){ items.push(lines[i].replace(/^\d+\. /,"")); i++; } out.push({ type:"ol", items }); continue; }
+        else if (l.trim())            { out.push({ type:"p", content:l }); }
+        i++;
+      }
+      return out;
+    }
+
+    function Bold({ t }) {
+      return t.split(/\*\*(.*?)\*\*/g).map((p,i) =>
+        i%2===1 ? <strong key={i} style={{fontWeight:700}}>{p}</strong> : p
+      );
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // RADAR CHART
+    // ══════════════════════════════════════════════════════════════
+    function RadarChart({ scores, dark }) {
+      const entries = Object.entries(scores).filter(([,v]) => typeof v==="number" && v>0);
+      if (entries.length < 3) return null;
+      const n=entries.length, cx=110, cy=110, maxR=70;
+      const pt = (i, pct) => {
+        const a = (i/n)*2*Math.PI - Math.PI/2;
+        return [+(cx+maxR*pct*Math.cos(a)).toFixed(1), +(cy+maxR*pct*Math.sin(a)).toFixed(1)];
+      };
+      const gridC = dark ? "#2a2724" : "#e8e4de";
+      const accC  = dark ? "#6b6ef6" : "#5b5ef4";
+      return (
+        <svg viewBox="0 0 220 220" style={{width:"100%",maxWidth:"180px",display:"block",margin:"0 auto"}}>
+          {[0.25,0.5,0.75,1].map(lvl => (
+            <polygon key={lvl}
+              points={entries.map((_,i) => { const [x,y]=pt(i,lvl); return `${x},${y}`; }).join(" ")}
+              fill="none" stroke={gridC} strokeWidth={lvl===1?"1":"0.5"} />
+          ))}
+          {entries.map((_,i) => { const [x,y]=pt(i,1); return <line key={i} x1={cx} y1={cy} x2={x} y2={y} stroke={gridC} strokeWidth="0.5"/>; })}
+          <polygon
+            points={entries.map(([,v],i) => { const [x,y]=pt(i,Math.min(v,10)/10); return `${x},${y}`; }).join(" ")}
+            fill={`${accC}28`} stroke={accC} strokeWidth="1.5"/>
+          {entries.map(([,v],i) => { const [x,y]=pt(i,Math.min(v,10)/10); return <circle key={i} cx={x} cy={y} r="3.5" fill={accC}/>; })}
+          {entries.map(([name,score],i) => {
+            const a=(i/n)*2*Math.PI-Math.PI/2, lr=maxR+24;
+            const lx=+(cx+lr*Math.cos(a)).toFixed(1), ly=+(cy+lr*Math.sin(a)).toFixed(1);
+            const short = name.split(" ").length>2 ? name.split(" ").map(w=>w[0]).join("") : name.split(" ")[0];
+            return (
+              <g key={i}>
+                <text x={lx} y={ly-5} textAnchor="middle" fontSize="7" fill={dark?"#706a64":"#8a8480"} fontFamily="DM Sans,sans-serif">{short}</text>
+                <text x={lx} y={ly+7} textAnchor="middle" fontSize="9" fill={scoreCol(score)} fontFamily="DM Mono,monospace" fontWeight="700">{score}</text>
+              </g>
+            );
+          })}
+        </svg>
+      );
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // PDF EXPORT
+    // ══════════════════════════════════════════════════════════════
+    function exportToPDF({ feedbackText, scoresData, designType, language, depth, imageUrl, name }) {
+      const elems = parseMarkdown(feedbackText);
+      const secs=[]; let cur=null, curC=[];
+      elems.forEach(el => { if(el.type==="h2"){ if(cur) secs.push({title:cur,content:curC}); cur=el.content; curC=[]; } else curC.push(el); });
+      if (cur) secs.push({title:cur,content:curC});
+      const avgScore = scoresData ? avg(scoresData) : null;
+      const renderEl = el => {
+        if (el.type==="p")  return `<p>${el.content.replace(/\*\*(.*?)\*\*/g,"<b>$1</b>")}</p>`;
+        if (el.type==="ul") return `<ul>${el.items.map(it=>`<li>${it.replace(/\*\*(.*?)\*\*/g,"<b>$1</b>")}</li>`).join("")}</ul>`;
+        if (el.type==="ol") return `<ol>${el.items.map(it=>`<li>${it.replace(/\*\*(.*?)\*\*/g,"<b>$1</b>")}</li>`).join("")}</ol>`;
+        return "";
+      };
+      const secHTML = secs.map(s => {
+        const m=SECTION_META[s.title]||{icon:"◆",col:"#5b5ef4"};
+        const sc=scoresData?.[s.title];
+        const scCol=sc?scoreCol(sc):"#8a8480";
+        return `<div class="sec"><div class="sec-head" style="border-left:3px solid ${m.col};background:#faf9f7"><span style="color:${m.col}">${m.icon}</span><h2>${s.title}</h2>${sc?`<span class="badge" style="color:${scCol};border-color:${scCol}44;background:${scCol}14">${sc}/10</span>`:""}</div><div class="sec-body">${s.content.map(renderEl).join("")}</div></div>`;
+      }).join("");
+      const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Design Critique — ${name||designType}</title><style>*{box-sizing:border-box;margin:0;padding:0;}body{font-family:'Segoe UI',system-ui,sans-serif;background:#fff;color:#1a1714;font-size:12.5px;line-height:1.75;padding:2cm 2.2cm;}.hdr{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:1.5rem;padding-bottom:1rem;border-bottom:2px solid #e8e4de;}.hdr h1{font-size:20px;font-weight:700;}.meta{font-size:10.5px;color:#8a8480;margin-top:3px;}.avg{font-size:26px;font-weight:700;color:#5b5ef4;line-height:1;}.avg-label{font-size:10px;color:#8a8480;text-align:right;}.img-wrap{margin-bottom:1.25rem;}.img-wrap img{width:100%;max-height:280px;object-fit:contain;border-radius:6px;border:1px solid #e8e4de;}.sec{margin-bottom:1rem;border:1px solid #e8e4de;border-radius:8px;overflow:hidden;}.sec-head{display:flex;align-items:center;gap:8px;padding:7px 14px;}.sec-head h2{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;flex:1;}.badge{font-size:11px;font-weight:700;border:1px solid;border-radius:4px;padding:1px 7px;}.sec-body{padding:9px 14px;}.sec-body p{margin-bottom:5px;}.sec-body ul,.sec-body ol{padding-left:1.3rem;margin-bottom:5px;}.sec-body li{margin-bottom:2px;}.footer{margin-top:1.5rem;padding-top:.75rem;border-top:1px solid #e8e4de;font-size:9.5px;color:#b8b4b0;text-align:center;}@media print{body{padding:1.5cm;}@page{margin:1.5cm;}}</style></head><body><div class="hdr"><div><h1>◈ Design Critique Report</h1><div class="meta">${designType} · ${depth.charAt(0).toUpperCase()+depth.slice(1)} · ${language} · ${new Date().toLocaleDateString("en-IN",{year:"numeric",month:"long",day:"numeric"})}</div>${name?`<div class="meta" style="margin-top:2px">${name}</div>`:""}</div>${avgScore?`<div><div class="avg">${avgScore}<span style="font-size:13px;color:#8a8480">/10</span></div><div class="avg-label">Avg Score</div></div>`:""}</div>${imageUrl?`<div class="img-wrap"><img src="${imageUrl}" alt="Design"/></div>`:""}${secHTML}<div class="footer">Generated by Critique Studio · Powered by Claude AI</div><script>window.onload=()=>setTimeout(()=>window.print(),400);<\/script></body></html>`;
+      const w = window.open("","_blank");
+      if (w) { w.document.write(html); w.document.close(); }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // RESPONSIVE HOOK
+    // ══════════════════════════════════════════════════════════════
+    function useBreakpoint() {
+      const [w, setW] = useState(typeof window !== "undefined" ? window.innerWidth : 1024);
+      useEffect(() => {
+        const fn = () => setW(window.innerWidth);
+        window.addEventListener("resize", fn);
+        return () => window.removeEventListener("resize", fn);
+      }, []);
+      return { isMobile:w<640, isDesktop:w>=1024 };
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // CHIP HELPER
+    // ══════════════════════════════════════════════════════════════
+    function chipStyle(color, bg, border) {
+      return { display:"inline-flex", alignItems:"center", fontFamily:"'DM Mono',monospace", fontSize:"0.6rem", color, background:bg, border:`1px solid ${border}`, borderRadius:"5px", padding:"0.18rem 0.5rem", letterSpacing:"0.04em", backdropFilter:"blur(8px)", whiteSpace:"nowrap" };
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // UPLOAD ZONE
+    // ══════════════════════════════════════════════════════════════
+    function UploadZone({ data, pipe, dragging, onDrop, onDragOver, onDragLeave, onClick, label, fileInputRef, onInput, C, isMobile }) {
+      return (
+        <div style={{marginBottom:"0.65rem"}}>
+          {label && (
+            <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"0.38rem",display:"flex",alignItems:"center",gap:"0.4rem"}}>
+              <span style={{width:"6px",height:"6px",borderRadius:"50%",background:label==="Before"?"#f59e0b":"#10b981",display:"inline-block"}}/>
+              {label}
+            </p>
+          )}
+          <div onDrop={onDrop} onDragOver={onDragOver} onDragLeave={onDragLeave} onClick={onClick}
+            style={{
+              border:`2px dashed ${dragging?C.accent:C.border}`,
+              borderRadius:"10px", background:dragging?C.accentLight:C.surfaceAlt,
+              minHeight:data||pipe?"auto":label?"148px":"178px",
+              display:"flex", alignItems:"center", justifyContent:"center",
+              overflow:"hidden", cursor:pipe?"default":"pointer", position:"relative",
+              transition:"border-color .2s,background .2s,box-shadow .2s",
+              boxShadow:dragging?`0 0 0 4px ${C.accent}18`:"none",
+            }}>
+            <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/jpg,image/webp" style={{display:"none"}} onChange={onInput}/>
+
+            {pipe ? (
+              <div style={{padding:"1.5rem",display:"flex",flexDirection:"column",alignItems:"center",gap:"0.75rem",width:"100%"}}>
+                <div style={{width:"28px",height:"28px",border:`3px solid ${C.accent}`,borderTopColor:"transparent",borderRadius:"50%",animation:"spin .8s linear infinite"}}/>
+                <div style={{textAlign:"center",width:"100%",maxWidth:"240px"}}>
+                  <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.78rem",fontWeight:500,color:C.text,marginBottom:"0.55rem",animation:"pulse 1.3s ease infinite"}}>{pipe.label}</p>
+                  <div style={{width:"100%",height:"5px",background:C.border,borderRadius:"3px",overflow:"hidden"}}>
+                    <div style={{height:"100%",width:`${pipe.pct}%`,background:`linear-gradient(90deg,${C.accent},#818cf8)`,borderRadius:"3px",transition:"width .35s ease"}}/>
+                  </div>
+                </div>
+              </div>
+            ) : data ? (
+              <div style={{position:"relative",width:"100%"}}>
+                <img src={data.previewUrl} alt="Uploaded design"
+                  style={{width:"100%",display:"block",maxHeight:isMobile?"210px":"270px",objectFit:"contain",background:"#f0f0f0",borderRadius:"8px"}}/>
+                <div style={{position:"absolute",bottom:"8px",left:"8px",display:"flex",flexWrap:"wrap",gap:"4px"}}>
+                  <span style={chipStyle(C.textMuted,"rgba(255,255,255,.88)",C.borderStrong)}>{fmtBytes(data.rawBytes)}</span>
+                  {data.compressed
+                    ? <span style={chipStyle(C.accentText,C.accentLight,`${C.accent}44`)}>⚡ → {fmtBytes(data.finalBytes)}</span>
+                    : <span style={chipStyle(C.greenText,C.greenLight,"#a7f3d0")}>✓ OK</span>}
+                </div>
+                <div style={{position:"absolute",top:"8px",right:"8px"}}>
+                  <span style={{...chipStyle(C.textMuted,"rgba(255,255,255,.92)",C.border),cursor:"pointer",padding:"0.22rem 0.6rem"}}
+                    onClick={e=>{e.stopPropagation();fileInputRef.current?.click();}}>↻ Change</span>
+                </div>
+              </div>
+            ) : (
+              <div style={{padding:isMobile?"1.25rem":"1.75rem 1.5rem",textAlign:"center",width:"100%"}}>
+                <div style={{fontSize:"24px",marginBottom:"0.55rem"}}>{label==="After"?"📸":"🖼️"}</div>
+                <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.88rem",fontWeight:600,color:C.text,marginBottom:"0.2rem"}}>
+                  {dragging?"Release to upload":`Drop ${label?label.toLowerCase():"design"} here`}
+                </p>
+                <p style={{fontFamily:"'DM Mono',monospace",fontSize:"0.62rem",color:C.textFaint,letterSpacing:"0.03em"}}>PNG · JPG · WEBP · up to 30 MB</p>
+                {isMobile && (
+                  <button onClick={e=>{e.stopPropagation();fileInputRef.current?.click();}}
+                    style={{marginTop:"0.85rem",background:C.accent,color:"#fff",border:"none",borderRadius:"8px",padding:"0.55rem 1.25rem",fontFamily:"'DM Sans',sans-serif",fontSize:"0.82rem",fontWeight:600,cursor:"pointer"}}>
+                    Browse Files
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // MAIN COMPONENT
+    // ══════════════════════════════════════════════════════════════
+    function DesignCritiqueBot() {
+      const [fileData,    setFileData]    = useState(null);
+      const [afterData,   setAfterData]   = useState(null);
+      const [isDragging,  setIsDragging]  = useState(false);
+      const [isDragAfter, setIsDragAfter] = useState(false);
+      const [pipeline,    setPipeline]    = useState(null);
+      const [afterPipe,   setAfterPipe]   = useState(null);
+      const [isAnalyzing, setIsAnalyzing] = useState(false);
+      const [apiPct,      setApiPct]      = useState(0);
+      const [feedback,    setFeedback]    = useState(null);
+      const [scores,      setScores]      = useState(null);
+      const [notice,      setNotice]      = useState(null);
+      const [err,         setErr]         = useState(null);
+      const [copiedSec,   setCopiedSec]   = useState(null);
+      const [designType,  setDesignType]  = useState("UI/App");
+      const [language,    setLanguage]    = useState("English");
+      const [depth,       setDepth]       = useState("standard");
+      const [compareMode, setCompareMode] = useState(false);
+      const [dark,        setDark]        = useState(() => LS.get(DARK_KEY) === "1");
+      const [history,     setHistory]     = useState(() => { try { return JSON.parse(LS.get(HISTORY_KEY,"[]")); } catch { return []; } });
+      const [showHistory,    setShowHistory]    = useState(false);
+      const [viewingHistory, setViewingHistory] = useState(null);
+      const [confirmClear,   setConfirmClear]   = useState(false);
+
+      const C = dark ? DARK : LIGHT;
+      const { isMobile, isDesktop } = useBreakpoint();
+      const fileRef      = useRef(null);
+      const afterFileRef = useRef(null);
+      const feedbackRef  = useRef(null);
+
+      useEffect(() => { LS.set(DARK_KEY, dark?"1":"0"); document.body.style.background = C.bg; }, [dark]);
+      useEffect(() => {
+        if (feedback && !isDesktop && feedbackRef.current)
+          setTimeout(() => feedbackRef.current.scrollIntoView({behavior:"smooth",block:"start"}), 150);
+      }, [feedback]);
+
+      // Hide boot screen once mounted
+      useEffect(() => {
+        const boot = document.getElementById("boot");
+        if (boot) { boot.style.opacity="0"; setTimeout(()=>boot.remove(),350); }
+      }, []);
+
+      const ingestFile = async (file, isAfter=false) => {
+        if (!file) return;
+        const v = validateFile(file);
+        if (!v.ok) { setErr(v); return; }
+        setErr(null);
+        if (!isAfter) { setFeedback(null); setNotice(null); setFileData(null); setScores(null); setViewingHistory(null); }
+        else          { setAfterData(null); }
+        const setPipe = isAfter ? setAfterPipe : setPipeline;
+        const setData = isAfter ? setAfterData : setFileData;
+        setPipe({ label:"Reading file…", pct:3 });
+        let dataUrl = null;
+        try {
+          dataUrl = await new Promise((res,rej) => {
+            const r = new FileReader();
+            r.onerror = () => rej({ error:"Could not read file.", hint:"Please try again." });
+            r.onload  = e => res(e.target.result);
+            r.readAsDataURL(file);
+          });
+        } catch(e) { setPipe(null); setErr(typeof e==="object"&&e.error?e:{error:"File read failed.",hint:"Try again."}); return; }
+        try {
+          const result = await compressPipeline(dataUrl, file.size, (label,pct) => setPipe({label,pct}));
+          setPipe(null);
+          setData({...result, name:file.name, rawBytes:file.size});
+          if (result.compressed && !isAfter)
+            setNotice(`Auto-compressed ${fmtBytes(file.size)} → ${fmtBytes(result.finalBytes)} in ${result.passes} pass${result.passes>1?"es":""} (${result.dimensions}).`);
+        } catch(e) { setPipe(null); setErr(typeof e==="object"&&e.error?e:{error:"Compression error.",hint:"Try a different image."}); }
+      };
+
+      const handleInput = isAfter => e => { const f=e.target.files[0]; e.target.value=""; if(f) ingestFile(f,isAfter); };
+      const handleDrop  = isAfter => e => { e.preventDefault(); isAfter?setIsDragAfter(false):setIsDragging(false); ingestFile(e.dataTransfer.files[0],isAfter); };
+      const handleReset = () => { setFileData(null);setAfterData(null);setFeedback(null);setErr(null);setNotice(null);setApiPct(0);setScores(null);setCompareMode(false);setViewingHistory(null); };
+
+      const analyze = async () => {
+        if (!fileData) { setErr({error:"Please upload a design first.",hint:"Drag & drop or click to browse."}); return; }
+        if (compareMode&&!afterData) { setErr({error:"Upload the 'After' design.",hint:"Compare mode needs both images."}); return; }
+        if (b64bytes(fileData.base64) > API_BASE64_HARD_LIMIT) { setErr({error:"Image payload exceeds 5 MB.",hint:"Reset and upload a smaller image."}); return; }
+        setIsAnalyzing(true); setFeedback(null); setErr(null); setApiPct(0);
+        const ticker = setInterval(() => setApiPct(p => p<88?p+Math.random()*5:p), 420);
+        try {
+          const content = compareMode
+            ? [
+                {type:"text",text:"BEFORE design:"},
+                {type:"image",source:{type:"base64",media_type:fileData.mime,data:fileData.base64}},
+                {type:"text",text:"AFTER (revised) design:"},
+                {type:"image",source:{type:"base64",media_type:afterData.mime,data:afterData.base64}},
+                {type:"text",text:"Compare these two designs and provide a before vs after critique."},
+              ]
+            : [
+                {type:"image",source:{type:"base64",media_type:fileData.mime,data:fileData.base64}},
+                {type:"text",text:"Provide a detailed design critique for this work."},
+              ];
+          const res = await fetch("https://api.anthropic.com/v1/messages", {
+            method:"POST",
+            headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({ model:"claude-sonnet-4-20250514", max_tokens:3000, system:buildPrompt(designType,depth,language,compareMode), messages:[{role:"user",content}] }),
+          });
+          clearInterval(ticker); setApiPct(100);
+          if (!res.ok) {
+            const body = await res.json().catch(()=>({}));
+            const msg  = body?.error?.message||"";
+            if (/5\s*mb|too large|exceeds/i.test(msg)) throw {error:"API rejected image: too large.",hint:"Reset and re-upload at a smaller size."};
+            throw {error:msg||`API error ${res.status}`,hint:"Please try again."};
+          }
+          const data = await res.json();
+          if (data.error) throw {error:data.error.message||"Unknown error.",hint:"Please try again."};
+          const rawText = (data.content||[]).map(b=>b.text||"").join("\n").trim();
+          if (!rawText) throw {error:"No response received from API.",hint:"Please try again."};
+          const parsedScores = parseScores(rawText);
+          const cleanText    = stripScores(rawText);
+          setFeedback(cleanText); setScores(parsedScores);
+          try {
+            const thumbnail = await makeThumbnail(fileData.previewUrl);
+            const entry = { id:Date.now(), date:new Date().toISOString(), designType, language, depth, compareMode, thumbnail, feedback:cleanText, scores:parsedScores, name:fileData.name, avg:parsedScores?avg(parsedScores):null };
+            const updated = [entry,...history].slice(0,MAX_HISTORY);
+            setHistory(updated); LS.set(HISTORY_KEY,JSON.stringify(updated));
+          } catch {}
+        } catch(e) { clearInterval(ticker); setErr(typeof e==="object"&&e.error?e:{error:String(e),hint:"Please try again."}); }
+        finally    { setIsAnalyzing(false); }
+      };
+
+      const renderFeedback = (text, scoresData) => {
+        const elems=parseMarkdown(text), secs=[]; let cur=null, curC=[];
+        elems.forEach(el => { if(el.type==="h2"){if(cur)secs.push({title:cur,content:curC});cur=el.content;curC=[];}else curC.push(el); });
+        if (cur) secs.push({title:cur,content:curC});
+        const pSt = {fontSize:"0.875rem",color:C.textBody,lineHeight:1.8,margin:"0 0 0.4rem",fontFamily:"'Inter',sans-serif"};
+        return secs.map((s,si) => {
+          const m  = SECTION_META[s.title]||{icon:"◆",col:C.accent,bgL:C.accentLight,bgD:C.accentLight};
+          const bg = dark?m.bgD:m.bgL;
+          const sc = scoresData?.[s.title];
+          const isCopied = copiedSec===s.title;
+          const copySection = () => {
+            const txt = s.content.map(el => {
+              if(el.type==="p")  return el.content;
+              if(el.type==="ul") return el.items.map(i=>"• "+i).join("\n");
+              if(el.type==="ol") return el.items.map((i,n)=>`${n+1}. `+i).join("\n");
+              return "";
+            }).join("\n\n");
+            navigator.clipboard?.writeText(`${s.title}\n\n${txt}`).then(()=>{setCopiedSec(s.title);setTimeout(()=>setCopiedSec(null),2000);}).catch(()=>{});
+          };
+          return (
+            <div key={si} style={{marginBottom:"0.75rem",background:C.surface,border:`1.5px solid ${C.border}`,borderRadius:"12px",overflow:"hidden",boxShadow:C.shadow,animation:`fadeUp .3s ease ${si*.04}s both`,transition:"background .25s"}}>
+              <div style={{background:bg,padding:"0.55rem 1rem",display:"flex",alignItems:"center",gap:"0.5rem",borderBottom:`1px solid ${m.col}22`}}>
+                <span style={{fontSize:"0.9rem",color:m.col,fontWeight:700}}>{m.icon}</span>
+                <h3 style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.75rem",fontWeight:700,color:m.col,margin:0,letterSpacing:"0.06em",textTransform:"uppercase",flex:1}}>{s.title}</h3>
+                {sc&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.7rem",fontWeight:700,color:scoreCol(sc),background:`${scoreCol(sc)}18`,border:`1px solid ${scoreCol(sc)}44`,borderRadius:"5px",padding:"0.1rem 0.45rem"}}>{sc}/10</span>}
+                <button onClick={copySection} style={{background:"none",border:"none",cursor:"pointer",color:isCopied?m.col:C.textFaint,fontSize:"13px",padding:"0 0 0 4px",transition:"color .2s",lineHeight:1,fontFamily:"monospace"}} title="Copy section">{isCopied?"✓":"⧉"}</button>
+              </div>
+              <div style={{padding:"0.8rem 1rem 0.7rem"}}>
+                {s.content.map((el,ci) => {
+                  if(el.type==="p") return <p key={ci} style={pSt}><Bold t={el.content}/></p>;
+                  if(el.type==="ul") return (
+                    <ul key={ci} style={{margin:"0 0 0.4rem",padding:0,listStyle:"none"}}>
+                      {el.items.map((it,ii)=>(
+                        <li key={ii} style={{...pSt,margin:"0 0 0.25rem",paddingLeft:"1.1rem",position:"relative"}}>
+                          <span style={{color:m.col,position:"absolute",left:0,fontWeight:700}}>›</span><Bold t={it}/>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                  if(el.type==="ol") return (
+                    <ol key={ci} style={{margin:"0 0 0.4rem",paddingLeft:"1.3rem"}}>
+                      {el.items.map((it,ii)=><li key={ii} style={{...pSt,margin:"0 0 0.25rem"}}><Bold t={it}/></li>)}
+                    </ol>
+                  );
+                  return null;
+                })}
+              </div>
+            </div>
+          );
+        });
+      };
+
+      const busy        = !!pipeline||!!afterPipe||isAnalyzing;
+      const px          = isMobile?"1rem":"1.5rem";
+      const curFeedback = viewingHistory?viewingHistory.feedback:feedback;
+      const curScores   = viewingHistory?viewingHistory.scores:scores;
+
+      return (
+        <>
+          <style>{`
+            @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap');
+            *, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+            html { -webkit-tap-highlight-color:transparent; }
+            @keyframes fadeUp  { from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)} }
+            @keyframes spin    { to{transform:rotate(360deg)} }
+            @keyframes shimmer { 0%{background-position:-200% 0}100%{background-position:200% 0} }
+            @keyframes pulse   { 0%,100%{opacity:.6}50%{opacity:1} }
+            @keyframes slideIn { from{transform:translateX(100%)}to{transform:translateX(0)} }
+            @keyframes slideUp { from{transform:translateY(100%)}to{transform:translateY(0)} }
+            ::-webkit-scrollbar{width:4px}
+            ::-webkit-scrollbar-track{background:transparent}
+            ::-webkit-scrollbar-thumb{background:${C.borderStrong};border-radius:3px}
+            .main-grid{display:grid;grid-template-columns:1fr;gap:1.25rem}
+            @media(min-width:1024px){.main-grid{grid-template-columns:400px 1fr;gap:1.5rem}}
+            .fb-scroll{max-height:70vh;overflow-y:auto}
+            @media(min-width:1024px){.fb-scroll{max-height:80vh}}
+            .drawer{position:fixed;top:0;right:0;width:100%;max-width:380px;height:100vh;z-index:200;display:flex;flex-direction:column;animation:slideIn .25s ease}
+            @media(max-width:639px){.drawer{top:auto;bottom:0;max-width:100%;height:82vh;border-radius:16px 16px 0 0;animation:slideUp .25s ease}}
+            .hist-item:hover{border-color:${C.accent} !important}
+            select{appearance:none;-webkit-appearance:none}
+            button:focus-visible{outline:2px solid ${C.accent};outline-offset:2px}
+          `}</style>
+
+          <div style={{minHeight:"100vh",background:C.bg,paddingBottom:"4rem",transition:"background .25s"}}>
+
+            {/* ══ HEADER ══ */}
+            <header style={{background:C.surface,borderBottom:`1px solid ${C.border}`,height:isMobile?"52px":"60px",padding:`0 ${px}`,display:"flex",alignItems:"center",justifyContent:"space-between",position:"sticky",top:0,zIndex:100,boxShadow:C.shadow,transition:"background .25s"}}>
+              <div style={{display:"flex",alignItems:"center",gap:"0.65rem"}}>
+                <div style={{width:isMobile?"28px":"32px",height:isMobile?"28px":"32px",background:`linear-gradient(135deg,${C.accent},#818cf8)`,borderRadius:"8px",display:"flex",alignItems:"center",justifyContent:"center",fontSize:isMobile?"13px":"15px",color:"#fff",boxShadow:`0 2px 8px ${C.accent}55`,flexShrink:0}}>◈</div>
+                <div>
+                  <div style={{fontFamily:"'DM Sans',sans-serif",fontSize:isMobile?"0.9rem":"1rem",fontWeight:700,color:C.text,letterSpacing:"-0.01em",lineHeight:1}}>Critique Studio</div>
+                  {!isMobile&&<div style={{fontFamily:"'DM Mono',monospace",fontSize:"0.55rem",color:C.textFaint,letterSpacing:"0.1em",textTransform:"uppercase"}}>AI Design Review</div>}
+                </div>
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:"0.45rem"}}>
+                <button onClick={()=>setShowHistory(true)}
+                  style={{position:"relative",background:C.surfaceAlt,border:`1px solid ${C.border}`,borderRadius:"8px",padding:isMobile?"0.38rem 0.6rem":"0.38rem 0.75rem",display:"flex",alignItems:"center",gap:"0.35rem",color:C.textMuted,fontFamily:"'DM Sans',sans-serif",fontSize:"0.78rem",fontWeight:500,cursor:"pointer"}}>
+                  <span>🕐</span>{!isMobile&&"History"}
+                  {history.length>0&&<span style={{position:"absolute",top:"-5px",right:"-5px",width:"16px",height:"16px",background:C.accent,borderRadius:"50%",fontSize:"0.5rem",color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontWeight:700}}>{history.length>9?"9+":history.length}</span>}
+                </button>
+                <button onClick={()=>setDark(d=>!d)}
+                  style={{background:C.surfaceAlt,border:`1px solid ${C.border}`,borderRadius:"8px",padding:"0.38rem 0.55rem",fontSize:"15px",lineHeight:1,cursor:"pointer"}}>
+                  {dark?"☀️":"🌙"}
+                </button>
+              </div>
+            </header>
+
+            <div style={{maxWidth:"1060px",margin:"0 auto",padding:`${isMobile?"1.5rem":"2.5rem"} ${px} 0`}}>
+
+              {/* ══ HERO ══ */}
+              <div style={{marginBottom:isMobile?"1.25rem":"1.75rem",animation:"fadeUp .5s ease both"}}>
+                <div style={{display:"inline-flex",alignItems:"center",background:C.accentLight,borderRadius:"20px",padding:"0.25rem 0.8rem",border:`1px solid ${C.accent}33`,marginBottom:"0.75rem"}}>
+                  <span style={{fontSize:"0.68rem",color:C.accentText,fontFamily:"'DM Sans',sans-serif",fontWeight:600}}>AI-Powered Design Critique</span>
+                </div>
+                <h1 style={{fontFamily:"'DM Sans',sans-serif",fontSize:isMobile?"1.55rem":"2.5rem",fontWeight:700,color:C.text,lineHeight:1.15,letterSpacing:"-0.02em",marginBottom:"0.45rem"}}>
+                  Expert feedback on{" "}
+                  <span style={{background:`linear-gradient(120deg,${C.accent},#818cf8,#06b6d4)`,WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent"}}>your designs.</span>
+                </h1>
+                <p style={{color:C.textMuted,fontFamily:"'Inter',sans-serif",fontSize:isMobile?"0.85rem":"0.93rem",maxWidth:"500px",lineHeight:1.65}}>
+                  Upload any design, pick your options, and get structured AI feedback with scores and actionable suggestions.
+                </p>
+              </div>
+
+              {/* ══ CONFIG BAR ══ */}
+              <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:"14px",padding:isMobile?"0.9rem 1rem":"1rem 1.25rem",marginBottom:"1.25rem",animation:"fadeUp .45s ease .1s both",boxShadow:C.shadow,transition:"background .25s"}}>
+                <div style={{marginBottom:"0.9rem"}}>
+                  <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"0.5rem"}}>Design Type</p>
+                  <div style={{display:"flex",flexWrap:"wrap",gap:"0.32rem"}}>
+                    {DESIGN_TYPES.map(dt=>(
+                      <button key={dt.id} onClick={()=>setDesignType(dt.id)}
+                        style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.78rem",fontWeight:500,color:designType===dt.id?"#fff":C.textBody,background:designType===dt.id?C.accent:C.surfaceAlt,border:`1px solid ${designType===dt.id?C.accent:C.border}`,borderRadius:"20px",padding:"0.3rem 0.8rem",cursor:"pointer",transition:"all .15s",display:"flex",alignItems:"center",gap:"0.3rem"}}>
+                        <span>{dt.icon}</span>{dt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div style={{display:"flex",flexWrap:"wrap",gap:isMobile?"0.75rem":"1.25rem"}}>
+                  <div style={{flex:1,minWidth:"170px"}}>
+                    <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"0.5rem"}}>Critique Depth</p>
+                    <div style={{display:"flex",gap:"0.3rem"}}>
+                      {DEPTHS.map(d=>(
+                        <button key={d.id} onClick={()=>setDepth(d.id)}
+                          style={{flex:1,fontFamily:"'DM Sans',sans-serif",fontSize:"0.74rem",fontWeight:500,color:depth===d.id?"#fff":C.textBody,background:depth===d.id?C.accent:C.surfaceAlt,border:`1px solid ${depth===d.id?C.accent:C.border}`,borderRadius:"8px",padding:"0.35rem 0.3rem",cursor:"pointer",transition:"all .15s",textAlign:"center",lineHeight:1.35}}>
+                          <div style={{fontWeight:600}}>{d.label}</div>
+                          <div style={{fontSize:"0.58rem",opacity:.75,marginTop:"1px"}}>{d.sub}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div style={{flex:1,minWidth:"155px"}}>
+                    <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"0.5rem"}}>Language</p>
+                    <div style={{position:"relative"}}>
+                      <select value={language} onChange={e=>setLanguage(e.target.value)}
+                        style={{width:"100%",padding:"0.42rem 2rem 0.42rem 0.75rem",fontFamily:"'DM Sans',sans-serif",fontSize:"0.82rem",background:C.surfaceAlt,color:C.text,border:`1px solid ${C.border}`,borderRadius:"8px",cursor:"pointer",transition:"border-color .15s"}}>
+                        {LANGUAGES.map(l=><option key={l.id} value={l.id}>{l.flag} {l.label}</option>)}
+                      </select>
+                      <span style={{position:"absolute",right:"10px",top:"50%",transform:"translateY(-50%)",pointerEvents:"none",color:C.textFaint,fontSize:"10px"}}>▾</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* ══ MAIN GRID ══ */}
+              <div className="main-grid">
+
+                {/* ── LEFT: UPLOAD ── */}
+                <div style={{animation:"fadeUp .45s ease .15s both"}}>
+                  <div style={{background:C.surface,borderRadius:"16px",border:`1.5px solid ${C.border}`,overflow:"hidden",boxShadow:C.shadow,marginBottom:"1rem",transition:"background .25s"}}>
+                    <div style={{padding:`0.85rem ${isMobile?"1rem":"1.25rem"}`,borderBottom:`1px solid ${C.border}`,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                      <div style={{display:"flex",alignItems:"center",gap:"0.5rem"}}>
+                        <div style={{width:"7px",height:"7px",background:fileData?C.green:C.accent,borderRadius:"50%",transition:"background .3s"}}/>
+                        <span style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.82rem",fontWeight:600,color:C.text}}>Upload Design</span>
+                      </div>
+                      <div style={{display:"flex",alignItems:"center",gap:"0.5rem"}}>
+                        <button onClick={()=>{setCompareMode(m=>!m);setAfterData(null);setAfterPipe(null);}}
+                          style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",fontWeight:500,color:compareMode?C.accentText:C.textMuted,background:compareMode?C.accentLight:"transparent",border:`1px solid ${compareMode?C.accent+"44":C.border}`,borderRadius:"6px",padding:"0.22rem 0.65rem",cursor:"pointer",transition:"all .15s"}}>
+                          {compareMode?"✓ Before & After":"⇄ Compare"}
+                        </button>
+                        <span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.6rem",color:C.textFaint,letterSpacing:"0.05em"}}>MAX 30 MB</span>
+                      </div>
+                    </div>
+
+                    <div style={{padding:isMobile?"0.85rem":"1rem"}}>
+                      <UploadZone
+                        data={fileData} pipe={pipeline} dragging={isDragging}
+                        onDrop={handleDrop(false)}
+                        onDragOver={e=>{e.preventDefault();if(!busy)setIsDragging(true);}}
+                        onDragLeave={()=>setIsDragging(false)}
+                        onClick={()=>{if(!busy)fileRef.current?.click();}}
+                        label={compareMode?"Before":null}
+                        fileInputRef={fileRef} onInput={handleInput(false)} C={C} isMobile={isMobile}
+                      />
+                      {compareMode&&(
+                        <UploadZone
+                          data={afterData} pipe={afterPipe} dragging={isDragAfter}
+                          onDrop={handleDrop(true)}
+                          onDragOver={e=>{e.preventDefault();if(!busy)setIsDragAfter(true);}}
+                          onDragLeave={()=>setIsDragAfter(false)}
+                          onClick={()=>{if(!busy)afterFileRef.current?.click();}}
+                          label="After"
+                          fileInputRef={afterFileRef} onInput={handleInput(true)} C={C} isMobile={isMobile}
+                        />
+                      )}
+                    </div>
+
+                    {notice&&(
+                      <div style={{margin:`0 ${isMobile?"0.85rem":"1rem"} 0.85rem`,display:"flex",gap:"0.5rem",alignItems:"flex-start",padding:"0.6rem 0.8rem",background:C.skyLight,border:`1px solid ${C.sky}44`,borderRadius:"8px"}}>
+                        <span style={{color:C.sky,flexShrink:0,fontSize:"13px",marginTop:"1px"}}>ℹ</span>
+                        <p style={{fontFamily:"'Inter',sans-serif",fontSize:"0.76rem",color:C.skyText,lineHeight:1.6}}>{notice}</p>
+                      </div>
+                    )}
+
+                    {err&&(
+                      <div style={{margin:`0 ${isMobile?"0.85rem":"1rem"} 0.85rem`,padding:"0.7rem 0.9rem",background:C.redLight,border:`1px solid ${C.red}44`,borderRadius:"8px"}}>
+                        <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.82rem",color:C.red,lineHeight:1.5,fontWeight:600}}>⚠ {err.error}</p>
+                        {err.hint&&<p style={{fontFamily:"'Inter',sans-serif",fontSize:"0.76rem",color:C.redText,lineHeight:1.5,marginTop:"0.2rem",opacity:.85}}>{err.hint}</p>}
+                      </div>
+                    )}
+
+                    {fileData&&!pipeline&&!afterPipe&&(
+                      <div style={{padding:`0 ${isMobile?"0.85rem":"1rem"} ${isMobile?"0.85rem":"1rem"}`,display:"flex",gap:"0.5rem",flexDirection:isMobile?"column":"row"}}>
+                        <button onClick={analyze} disabled={busy}
+                          style={{flex:1,padding:isMobile?"0.9rem 1rem":"0.78rem 1rem",background:isAnalyzing?`linear-gradient(90deg,${C.accent} 25%,#818cf8 50%,${C.accent} 75%)`:C.accent,backgroundSize:isAnalyzing?"200% 100%":"auto",animation:isAnalyzing?"shimmer 1.5s infinite":"none",color:"#fff",border:"none",borderRadius:"10px",fontFamily:"'DM Sans',sans-serif",fontSize:"0.88rem",fontWeight:600,cursor:busy?"not-allowed":"pointer",opacity:busy&&!isAnalyzing?0.5:1,boxShadow:`0 2px 8px ${C.accent}44`,transition:"opacity .2s"}}>
+                          {isAnalyzing?(
+                            <span style={{display:"flex",alignItems:"center",justifyContent:"center",gap:"0.5rem"}}>
+                              <span style={{width:"12px",height:"12px",border:"2px solid #fff",borderTopColor:"transparent",borderRadius:"50%",display:"inline-block",animation:"spin .75s linear infinite"}}/>
+                              Analysing · {Math.round(apiPct)}%
+                            </span>
+                          ):compareMode?"⇄ Compare Designs":"✦ Critique This Design"}
+                        </button>
+                        <button onClick={handleReset} disabled={busy}
+                          style={{padding:isMobile?"0.9rem 1rem":"0.78rem 1rem",background:C.surfaceAlt,border:`1.5px solid ${C.border}`,borderRadius:"10px",color:C.textMuted,fontFamily:"'DM Sans',sans-serif",fontSize:"0.85rem",fontWeight:500,cursor:busy?"not-allowed":"pointer",opacity:busy?0.4:1}}>
+                          Reset
+                        </button>
+                      </div>
+                    )}
+
+                    {isAnalyzing&&(
+                      <div style={{height:"3px",background:C.border}}>
+                        <div style={{height:"100%",width:`${apiPct}%`,background:`linear-gradient(90deg,${C.accent},#818cf8,${C.sky})`,transition:"width .4s ease"}}/>
+                      </div>
+                    )}
+                  </div>
+
+                  {!curFeedback&&!isAnalyzing&&!pipeline&&(
+                    <div style={{background:C.surface,borderRadius:"12px",border:`1px solid ${C.border}`,padding:"0.9rem 1rem",boxShadow:C.shadow,transition:"background .25s"}}>
+                      <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,letterSpacing:"0.07em",textTransform:"uppercase",marginBottom:"0.55rem"}}>What gets evaluated</p>
+                      <div style={{display:"flex",flexWrap:"wrap",gap:"0.32rem"}}>
+                        {(depth==="quick"?QUICK_SECTIONS:ALL_SECTIONS).map(t=>{
+                          const m=SECTION_META[t]||{};
+                          return <span key={t} style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",fontWeight:500,color:m.col||C.accent,background:dark?(m.bgD||C.accentLight):(m.bgL||C.accentLight),border:`1px solid ${(m.col||C.accent)}33`,borderRadius:"20px",padding:"0.22rem 0.65rem"}}>{m.icon} {t}</span>;
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* ── RIGHT: RESULTS ── */}
+                {curFeedback ? (
+                  <div ref={feedbackRef} style={{animation:"fadeUp .4s ease both"}}>
+                    <div style={{background:C.surface,borderRadius:"12px 12px 0 0",border:`1.5px solid ${C.border}`,borderBottom:"none",padding:`0.8rem ${isMobile?"1rem":"1.15rem"}`,display:"flex",alignItems:"center",justifyContent:"space-between",boxShadow:C.shadow,transition:"background .25s"}}>
+                      <div style={{display:"flex",alignItems:"center",gap:"0.55rem",flexWrap:"wrap"}}>
+                        <span style={{fontSize:"15px"}}>✦</span>
+                        <span style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.88rem",fontWeight:700,color:C.text}}>{viewingHistory?"Past Critique":"Critique Report"}</span>
+                        {curScores&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.63rem",color:C.accent,fontWeight:700,background:C.accentLight,border:`1px solid ${C.accent}33`,borderRadius:"5px",padding:"0.1rem 0.5rem"}}>avg {avg(curScores)}/10</span>}
+                      </div>
+                      <div style={{display:"flex",gap:"0.4rem"}}>
+                        <button onClick={()=>exportToPDF({feedbackText:curFeedback,scoresData:curScores,designType:viewingHistory?.designType||designType,language:viewingHistory?.language||language,depth:viewingHistory?.depth||depth,imageUrl:viewingHistory?.thumbnail||fileData?.previewUrl,name:viewingHistory?.name||fileData?.name})}
+                          style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",fontWeight:600,color:C.accentText,background:C.accentLight,border:`1px solid ${C.accent}33`,borderRadius:"6px",padding:"0.22rem 0.7rem",cursor:"pointer",display:"flex",alignItems:"center",gap:"0.3rem"}}>
+                          ↓ PDF
+                        </button>
+                        <button onClick={()=>{setFeedback(null);setViewingHistory(null);setScores(null);}}
+                          style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.75rem",color:C.textMuted,background:"none",border:`1px solid ${C.border}`,borderRadius:"6px",padding:"0.2rem 0.6rem",cursor:"pointer"}}>✕</button>
+                      </div>
+                    </div>
+                    <div className="fb-scroll" style={{background:C.surfaceAlt,border:`1.5px solid ${C.border}`,borderTop:"none",borderRadius:"0 0 12px 12px",padding:`0.85rem ${isMobile?"0.85rem":"1rem"} 0.5rem`,boxShadow:C.shadow,transition:"background .25s"}}>
+                      {curScores&&Object.keys(curScores).length>=3&&(
+                        <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:"10px",padding:"0.85rem 1rem",marginBottom:"0.85rem",display:"flex",alignItems:"center",justifyContent:"space-between",gap:"1rem",flexWrap:"wrap",transition:"background .25s"}}>
+                          <div style={{flex:1,minWidth:"160px"}}>
+                            <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:"0.55rem"}}>Score Breakdown</p>
+                            <div style={{display:"flex",flexWrap:"wrap",gap:"0.3rem"}}>
+                              {Object.entries(curScores).map(([k,v])=>(
+                                <span key={k} style={{fontFamily:"'DM Mono',monospace",fontSize:"0.6rem",color:scoreCol(v),background:`${scoreCol(v)}14`,border:`1px solid ${scoreCol(v)}33`,borderRadius:"5px",padding:"0.1rem 0.45rem",fontWeight:700}}>
+                                  {SECTION_META[k]?.icon||"◆"} {v}/10
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          {Object.keys(curScores).length>=5&&<RadarChart scores={curScores} dark={dark}/>}
+                        </div>
+                      )}
+                      {renderFeedback(curFeedback,curScores)}
+                    </div>
+                  </div>
+                ) : !curFeedback&&!fileData&&!pipeline&&isDesktop&&(
+                  <div style={{display:"flex",flexDirection:"column",gap:"0.65rem",animation:"fadeUp .5s ease .2s both"}}>
+                    <div style={{background:C.surface,border:`1.5px solid ${C.border}`,borderRadius:"12px",padding:"1rem 1.1rem",boxShadow:C.shadow,transition:"background .25s"}}>
+                      <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.7rem",fontWeight:600,color:C.textMuted,letterSpacing:"0.07em",textTransform:"uppercase",marginBottom:"0.65rem"}}>Report Preview</p>
+                      {[
+                        {icon:"◈",col:"#5b5ef4",bg:dark?"#1e1d3a":"#ededfd",title:"Design Overview",body:"Layout, elements, colors, typography and overall visual style."},
+                        {icon:"▲",col:"#10b981",bg:dark?"#0a1f18":"#ecfdf5",title:"Visual Hierarchy",body:"Whether key information stands out clearly."},
+                        {icon:"◉",col:"#f59e0b",bg:dark?"#1c1a0a":"#fffbeb",title:"Color Usage",body:"Palette harmony, contrast, and emotional tone."},
+                        {icon:"✦",col:"#10b981",bg:dark?"#0a1f18":"#ecfdf5",title:"Strengths",body:"2–3 things that already work well in the design."},
+                        {icon:"→",col:"#8b5cf6",bg:dark?"#1a1530":"#f5f3ff",title:"Actionable Suggestions",body:"Concrete next steps with specific values."},
+                      ].map((item,i)=>(
+                        <div key={i} style={{background:C.surfaceAlt,border:`1px solid ${C.border}`,borderRadius:"10px",padding:"0.65rem 0.9rem",display:"flex",gap:"0.65rem",alignItems:"flex-start",marginBottom:"0.5rem",opacity:.65}}>
+                          <div style={{width:"26px",height:"26px",background:item.bg,borderRadius:"7px",display:"flex",alignItems:"center",justifyContent:"center",fontSize:"12px",color:item.col,flexShrink:0}}>{item.icon}</div>
+                          <div>
+                            <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.77rem",fontWeight:600,color:C.text,marginBottom:"0.06rem"}}>{item.title}</p>
+                            <p style={{fontFamily:"'Inter',sans-serif",fontSize:"0.72rem",color:C.textMuted,lineHeight:1.5}}>{item.body}</p>
+                          </div>
+                        </div>
+                      ))}
+                      <p style={{fontFamily:"'DM Mono',monospace",fontSize:"0.6rem",color:C.textFaint,textAlign:"center",marginTop:"0.2rem",letterSpacing:"0.04em"}}>+ {ALL_SECTIONS.length-5} more sections · per-section scores · radar chart</p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* ══ HISTORY DRAWER ══ */}
+          {showHistory&&(
+            <>
+              <div onClick={()=>{setShowHistory(false);setConfirmClear(false);}} style={{position:"fixed",inset:0,background:C.overlay,zIndex:199,backdropFilter:"blur(3px)"}}/>
+              <div className="drawer" style={{background:C.surface,boxShadow:C.shadowLg,borderLeft:`1px solid ${C.border}`}}>
+                <div style={{padding:"1rem 1.25rem",borderBottom:`1px solid ${C.border}`,display:"flex",alignItems:"center",justifyContent:"space-between",flexShrink:0}}>
+                  <div>
+                    <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.95rem",fontWeight:700,color:C.text}}>Critique History</p>
+                    <p style={{fontFamily:"'DM Mono',monospace",fontSize:"0.62rem",color:C.textMuted,marginTop:"2px"}}>{history.length} saved · auto-saved after each analysis</p>
+                  </div>
+                  <div style={{display:"flex",gap:"0.4rem"}}>
+                    {history.length>0&&!confirmClear&&(
+                      <button onClick={()=>setConfirmClear(true)}
+                        style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",color:C.red,background:"none",border:`1px solid ${C.red}44`,borderRadius:"6px",padding:"0.22rem 0.65rem",cursor:"pointer"}}>
+                        Clear all
+                      </button>
+                    )}
+                    {confirmClear&&(
+                      <div style={{display:"flex",gap:"0.3rem"}}>
+                        <button onClick={()=>{setHistory([]);LS.remove(HISTORY_KEY);setConfirmClear(false);}}
+                          style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",color:"#fff",background:C.red,border:"none",borderRadius:"6px",padding:"0.22rem 0.65rem",cursor:"pointer",fontWeight:600}}>Confirm</button>
+                        <button onClick={()=>setConfirmClear(false)}
+                          style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.72rem",color:C.textMuted,background:"none",border:`1px solid ${C.border}`,borderRadius:"6px",padding:"0.22rem 0.55rem",cursor:"pointer"}}>Cancel</button>
+                      </div>
+                    )}
+                    <button onClick={()=>{setShowHistory(false);setConfirmClear(false);}}
+                      style={{background:"none",border:`1px solid ${C.border}`,borderRadius:"6px",padding:"0.22rem 0.65rem",cursor:"pointer",color:C.textMuted,fontSize:"0.82rem"}}>✕</button>
+                  </div>
+                </div>
+                <div style={{flex:1,overflowY:"auto",padding:"0.75rem 1rem"}}>
+                  {history.length===0?(
+                    <div style={{textAlign:"center",padding:"3rem 1rem"}}>
+                      <p style={{fontSize:"2.5rem",marginBottom:"0.75rem"}}>🕐</p>
+                      <p style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.88rem",fontWeight:600,color:C.text,marginBottom:"0.3rem"}}>No history yet</p>
+                      <p style={{fontFamily:"'Inter',sans-serif",fontSize:"0.78rem",color:C.textMuted,lineHeight:1.6}}>Critiques are saved here automatically after each analysis.</p>
+                    </div>
+                  ):history.map((item,i)=>{
+                    const sc=item.avg||(item.scores?avg(item.scores):null);
+                    return (
+                      <div key={item.id} className="hist-item"
+                        onClick={()=>{setViewingHistory(item);setShowHistory(false);setConfirmClear(false);}}
+                        style={{display:"flex",gap:"0.75rem",alignItems:"flex-start",padding:"0.75rem",background:C.surfaceAlt,border:`1px solid ${C.border}`,borderRadius:"10px",marginBottom:"0.5rem",cursor:"pointer",transition:"border-color .15s",animation:`fadeUp .25s ease ${i*.04}s both`}}>
+                        {item.thumbnail&&<img src={item.thumbnail} alt="" style={{width:"52px",height:"40px",objectFit:"cover",borderRadius:"6px",flexShrink:0,background:C.border}}/>}
+                        <div style={{flex:1,minWidth:0}}>
+                          <div style={{display:"flex",alignItems:"center",gap:"0.4rem",marginBottom:"0.2rem"}}>
+                            <span style={{fontFamily:"'DM Sans',sans-serif",fontSize:"0.8rem",fontWeight:600,color:C.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flex:1}}>{item.name||"Design"}</span>
+                            {sc&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.62rem",color:scoreCol(parseFloat(sc)),fontWeight:700,flexShrink:0}}>{sc}/10</span>}
+                          </div>
+                          <div style={{display:"flex",flexWrap:"wrap",gap:"0.3rem",alignItems:"center"}}>
+                            <span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.58rem",color:C.textFaint}}>{new Date(item.date).toLocaleDateString("en-IN",{day:"numeric",month:"short",year:"2-digit"})}</span>
+                            <span style={{color:C.textFaint,fontSize:"0.55rem"}}>·</span>
+                            <span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.58rem",color:C.accentText}}>{item.designType}</span>
+                            <span style={{color:C.textFaint,fontSize:"0.55rem"}}>·</span>
+                            <span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.58rem",color:C.textFaint}}>{item.language}</span>
+                            {item.compareMode&&<span style={{fontFamily:"'DM Mono',monospace",fontSize:"0.58rem",color:C.amber}}>⇄</span>}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </>
+      );
+    }
+
+    // ── Mount ──────────────────────────────────────────────────────
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<DesignCritiqueBot />);
+  </script>
+</body>
+</html>
